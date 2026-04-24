@@ -1,0 +1,345 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>meme cats</title>
+  <style>
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+
+    html, body {
+      width: 100%; height: 100vh;
+      overflow: hidden;
+      background: #f9f6f0;
+    }
+
+    #stage {
+      position: relative;
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+    }
+
+    /* Text spans are positioned absolutely by the layout engine */
+    .line {
+      position: absolute;
+      white-space: nowrap;
+      color: #1c1916;
+      font: 19px/30px Georgia, "Times New Roman", serif;
+      pointer-events: none;
+      user-select: none;
+    }
+
+    /* Cats sit above the text layer */
+    .cat {
+      position: absolute;
+      width: 210px;
+      height: auto;
+      cursor: grab;
+      user-select: none;
+      -webkit-user-select: none;
+      touch-action: none;
+      filter: drop-shadow(0 3px 10px rgba(0, 0, 0, 0.18));
+    }
+    .cat.dragging { cursor: grabbing; }
+  </style>
+</head>
+<body>
+<div id="stage"></div>
+
+<script type="module">
+  import { prepareWithSegments, layoutNextLine } from
+    'https://unpkg.com/@chenglou/pretext@0.0.6/dist/layout.js';
+
+  // ── Polygon geometry ─────────────────────────────────────────────────────
+  // Ported from pretext's wrap-geometry.ts (not in the dist bundle).
+
+  /** X-intersections of a closed polygon at scan line y. */
+  function polyXsAtY(pts, y) {
+    const xs = [];
+    let a = pts[pts.length - 1];
+    for (const b of pts) {
+      if ((a.y <= y && y < b.y) || (b.y <= y && y < a.y))
+        xs.push(a.x + ((y - a.y) * (b.x - a.x)) / (b.y - a.y));
+      a = b;
+    }
+    return xs.sort((a, b) => a - b);
+  }
+
+  /** Widest x-interval the polygon occupies in the band [top, bot], with padding. */
+  function polyIntervalForBand(pts, top, bot, hPad, vPad) {
+    let l = Infinity, r = -Infinity;
+    for (let y = Math.floor(top - vPad); y <= Math.ceil(bot + vPad); y++) {
+      const xs = polyXsAtY(pts, y + 0.5);
+      for (let i = 0; i + 1 < xs.length; i += 2) {
+        if (xs[i]     < l) l = xs[i];
+        if (xs[i + 1] > r) r = xs[i + 1];
+      }
+    }
+    return isFinite(l) ? { l: l - hPad, r: r + hPad } : null;
+  }
+
+  /** Remove blocked intervals from the base, return remaining text-width slots. */
+  function carveSlots(base, blocked) {
+    let slots = [base];
+    for (const b of blocked) {
+      const next = [];
+      for (const s of slots) {
+        if (b.r <= s.l || b.l >= s.r) { next.push(s); continue; }
+        if (b.l > s.l) next.push({ l: s.l, r: b.l });
+        if (b.r < s.r) next.push({ l: b.r, r: s.r });
+      }
+      slots = next;
+    }
+    return slots.filter(s => s.r - s.l >= 40);
+  }
+
+  /** Map normalized hull points [0,1]² to screen rect. */
+  function transformHull(pts, x, y, w, h) {
+    return pts.map(p => ({ x: x + p.x * w, y: y + p.y * h }));
+  }
+
+  // ── Alpha-hull extraction ─────────────────────────────────────────────────
+  // Rasterises the image into an OffscreenCanvas, samples the alpha channel,
+  // smooth the left/right silhouette edges, and returns a polygon in [0,1]²
+  // coordinates relative to the full image rect.
+
+  async function computeHull(imgEl) {
+    const MAX = 320, SMOOTH = 5, THRESH = 12;
+    const ar = imgEl.naturalWidth / imgEl.naturalHeight;
+    const cw = ar >= 1 ? MAX : Math.max(64, Math.round(MAX * ar));
+    const ch = ar >= 1 ? Math.max(64, Math.round(MAX / ar)) : MAX;
+
+    // OffscreenCanvas with canvas fallback for older Safari
+    let canvas, ctx;
+    try {
+      canvas = new OffscreenCanvas(cw, ch);
+      ctx    = canvas.getContext('2d');
+    } catch {
+      canvas = document.createElement('canvas');
+      canvas.width = cw; canvas.height = ch;
+      ctx = canvas.getContext('2d');
+    }
+    ctx.drawImage(imgEl, 0, 0, cw, ch);
+    const { data } = ctx.getImageData(0, 0, cw, ch);
+
+    // Per-row leftmost / rightmost opaque pixel
+    const L = new Array(ch).fill(null);
+    const R = new Array(ch).fill(null);
+    for (let y = 0; y < ch; y++) {
+      let l = -1, r = -1;
+      for (let x = 0; x < cw; x++) {
+        if (data[(y * cw + x) * 4 + 3] >= THRESH) { if (l < 0) l = x; r = x; }
+      }
+      if (l >= 0) { L[y] = l; R[y] = r + 1; }
+    }
+
+    const rows = [];
+    for (let y = 0; y < ch; y++) if (L[y] !== null) rows.push(y);
+
+    // Fully transparent image → rectangular hull covering entire rect
+    if (!rows.length) return [{ x: 0, y: 0 }, { x: 1, y: 0 }, { x: 1, y: 1 }, { x: 0, y: 1 }];
+
+    // Smooth edges with a sliding window mean
+    const sL = new Float32Array(ch);
+    const sR = new Float32Array(ch);
+    for (const y of rows) {
+      let ls = 0, rs = 0, n = 0;
+      for (let o = -SMOOTH; o <= SMOOTH; o++) {
+        const sy = y + o;
+        if (sy >= 0 && sy < ch && L[sy] !== null) { ls += L[sy]; rs += R[sy]; n++; }
+      }
+      sL[y] = n ? ls / n : 0;
+      sR[y] = n ? rs / n : cw;
+    }
+
+    // Sample ~52 rows to keep the polygon compact
+    const step = Math.max(1, Math.floor(rows.length / 52));
+    const samp = [];
+    for (let i = 0; i < rows.length; i += step) samp.push(rows[i]);
+    if (samp[samp.length - 1] !== rows[rows.length - 1]) samp.push(rows[rows.length - 1]);
+
+    // Build closed polygon: left edge top→bot, right edge bot→top
+    // Normalize to [0,1]² relative to the full image canvas
+    const pts = [];
+    for (const y of samp)                           pts.push({ x: sL[y] / cw, y: (y + 0.5) / ch });
+    for (let i = samp.length - 1; i >= 0; i--)     pts.push({ x: sR[samp[i]] / cw, y: (samp[i] + 0.5) / ch });
+    return pts;
+  }
+
+  // ── Cat meme text ─────────────────────────────────────────────────────────
+
+  const SNIPPET =
+    'oh hai, can i haz cheeseburger pls? no. srsly, can i haz? nom nom nom. ' +
+    'much wow, very cat. halp. kthxbai. iz watchin u. ceiling cat iz watching. ' +
+    'breffast tiem. im in ur base. i has a flavor. invisible bike. ' +
+    'i made u a cookie but i eated it. o rly? ya rly! dis iz srs bznz. lolwut. ' +
+    'oh noes. i can has moar? pls pls pls. k thx bai. omg. srsly tho. very much wow. ' +
+    'such amaze. many purr. so fluff. much sleepy. wow. very bored. ' +
+    'i iz cat. u iz hooman. we iz fren. can i sit on ur lap? no? yes? ok fine. ' +
+    'pls to be giving treatz. i boop ur nose. i knock dis off. why did u do dat? ' +
+    'oh noes. dis iz teh end. but srsly tho, can i haz? just one? nom. kthxbai. ';
+  const BODY = SNIPPET.repeat(30);
+
+  // ── Layout constants ──────────────────────────────────────────────────────
+
+  const FONT  = '19px Georgia, "Times New Roman", serif';
+  const LH    = 30;    // line height px (matches CSS)
+  const MX    = 52;    // left/right margin
+  const MY    = 30;    // top/bottom margin
+  const CAT_W = 210;   // displayed cat width
+  const H_PAD = 18;    // horizontal breathing room around cat silhouette
+  const V_PAD = 8;     // vertical breathing room around cat silhouette
+
+  // ── DOM ───────────────────────────────────────────────────────────────────
+
+  const stage = document.getElementById('stage');
+
+  // Text lives in a dedicated layer so cat images always render on top
+  const textLayer = document.createElement('div');
+  textLayer.style.cssText = 'position:absolute;inset:0;pointer-events:none;overflow:hidden;';
+  stage.appendChild(textLayer);
+
+  const pool  = [];     // reusable <span> line elements
+  let prepared = null;
+  let cats     = [];
+  let rafPending = false;
+
+  function getPoolEl(i) {
+    if (i >= pool.length) {
+      const el = document.createElement('span');
+      el.className = 'line';
+      textLayer.appendChild(el);
+      pool.push(el);
+    }
+    return pool[i];
+  }
+
+  // ── Layout pass ───────────────────────────────────────────────────────────
+
+  function doLayout() {
+    const W = window.innerWidth, H = window.innerHeight;
+    const base = { l: MX, r: W - MX };
+    let cursor = { segmentIndex: 0, graphemeIndex: 0 };
+    let lineIdx = 0;
+    let y = MY;
+
+    outer: while (y + LH <= H - MY) {
+      // ① Compute blocked x-intervals from every cat's silhouette
+      const blocked = [];
+      for (const cat of cats) {
+        const screen = transformHull(cat.hull, cat.x, cat.y, cat.dw, cat.dh);
+        const iv = polyIntervalForBand(screen, y, y + LH, H_PAD, V_PAD);
+        if (iv) blocked.push(iv);
+      }
+
+      // ② Carve ALL available text slots for this line band
+      const slots = carveSlots(base, blocked);
+
+      // ③ Fill EVERY slot left-to-right with consecutive text.
+      //    This is what makes text hug all sides — left, right, above, below.
+      for (const slot of slots) {
+        let line = layoutNextLine(prepared, cursor, slot.r - slot.l);
+        if (!line) {
+          cursor = { segmentIndex: 0, graphemeIndex: 0 };
+          line = layoutNextLine(prepared, cursor, slot.r - slot.l);
+          if (!line) break outer;
+        }
+        const el = getPoolEl(lineIdx++);
+        if (el.textContent !== line.text) el.textContent = line.text;
+        el.style.left    = Math.round(slot.l) + 'px';
+        el.style.top     = Math.round(y) + 'px';
+        el.style.display = '';
+        cursor = line.end;
+      }
+
+      y += LH;
+    }
+
+    // Hide leftover pool elements from a previous (wider) layout
+    for (let i = lineIdx; i < pool.length; i++) pool[i].style.display = 'none';
+  }
+
+  function scheduleLayout() {
+    if (rafPending) return;
+    rafPending = true;
+    requestAnimationFrame(() => { rafPending = false; doLayout(); });
+  }
+
+  // ── Drag handling ─────────────────────────────────────────────────────────
+
+  function attachDrag(cat) {
+    let ox, oy, cx0, cy0;
+
+    cat.el.addEventListener('pointerdown', e => {
+      e.preventDefault();
+      cat.el.setPointerCapture(e.pointerId);
+      cat.el.classList.add('dragging');
+      ox = e.clientX; oy = e.clientY;
+      cx0 = cat.x;   cy0 = cat.y;
+    });
+
+    cat.el.addEventListener('pointermove', e => {
+      if (!cat.el.classList.contains('dragging')) return;
+      cat.x = cx0 + e.clientX - ox;
+      cat.y = cy0 + e.clientY - oy;
+      cat.el.style.left = cat.x + 'px';
+      cat.el.style.top  = cat.y + 'px';
+      scheduleLayout();
+    });
+
+    cat.el.addEventListener('pointerup',     () => cat.el.classList.remove('dragging'));
+    cat.el.addEventListener('pointercancel', () => cat.el.classList.remove('dragging'));
+  }
+
+  // ── Initialise ────────────────────────────────────────────────────────────
+
+  // Spread cats across the four quadrants
+  const STARTS = [
+    [0.55, 0.05],   // upper-right
+    [0.08, 0.06],   // upper-left
+    [0.58, 0.53],   // lower-right
+    [0.07, 0.54],   // lower-left
+  ];
+
+  async function init() {
+    // Prepare text once (canvas measurement, cached)
+    prepared = prepareWithSegments(BODY, FONT);
+
+    // Load all cats in parallel, computing their silhouette hulls
+    cats = await Promise.all(
+      ['images/cat1.png', 'images/cat2.png', 'images/cat3.png', 'images/cat4.png']
+        .map(async (src, i) => {
+          const el       = document.createElement('img');
+          el.src         = src;
+          el.alt         = '';
+          el.draggable   = false;
+          el.className   = 'cat';
+          stage.appendChild(el);   // cats go in after text spans are seeded
+
+          await el.decode();
+          const hull = await computeHull(el);
+
+          const dw = CAT_W;
+          const dh = Math.round(CAT_W * el.naturalHeight / el.naturalWidth);
+
+          const [fx, fy] = STARTS[i];
+          const x = Math.round(fx * (window.innerWidth  - dw));
+          const y = Math.round(fy * (window.innerHeight - dh));
+          el.style.left = x + 'px';
+          el.style.top  = y + 'px';
+
+          const cat = { el, hull, x, y, dw, dh };
+          attachDrag(cat);
+          return cat;
+        })
+    );
+
+    doLayout();
+    window.addEventListener('resize', scheduleLayout);
+  }
+
+  init();
+</script>
+</body>
+</html>
